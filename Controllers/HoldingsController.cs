@@ -870,8 +870,186 @@ public sealed class HoldingsController(
         var newlyCreatedHoldings = 0;
         var reconciledExistingPurchases = 0;
 
+        // Migrate legacy holdings with recorded sales before the normal row-by-row sync.
+        // Keep the original holding and sale IDs for the client identified by the
+        // stored allocations. Move only other clients' unallocated purchase lots.
+        // Do not replay or rewrite historical sales during an Excel import.
+        var excelRowsBySerial = rows.ToDictionary(x => x.SerialNo);
+        var legacySources = existingHoldings
+            .Where(h => !h.PortfolioClientId.HasValue && h.Purchases.Any(p =>
+                p.ExcelSerialNo.HasValue && excelRowsBySerial.ContainsKey(p.ExcelSerialNo.Value)))
+            .ToList();
+
+        foreach (var source in legacySources)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var lots = source.Purchases.ToList();
+            var lotIds = lots.Select(p => p.Id).ToList();
+            var sourceSales = await db.StockSales
+                .Where(s => s.StockHoldingId == source.Id)
+                .ToListAsync(ct);
+            var saleIds = sourceSales.Select(s => s.Id).ToList();
+            var allocations = await db.StockSaleAllocations
+                .Where(a => lotIds.Contains(a.StockPurchaseId) || saleIds.Contains(a.StockSaleId))
+                .ToListAsync(ct);
+
+            // The existing normal reconciliation handles holdings without sales.
+            if (sourceSales.Count == 0 && allocations.Count == 0)
+                continue;
+
+            string label = $"Holding {source.Id} ({source.Symbol})";
+            var lotsById = lots.ToDictionary(p => p.Id);
+            var clientByLotId = new Dictionary<int, int>();
+
+            // Never infer a client for a missing or manual purchase.
+            foreach (var lot in lots)
+            {
+                if (lot.UserId != userId || !lot.ExcelSerialNo.HasValue ||
+                    !excelRowsBySerial.TryGetValue(lot.ExcelSerialNo.Value, out var excelRow) ||
+                    !importsBySerial.TryGetValue(excelRow.SerialNo, out var matchedLot) ||
+                    matchedLot.Id != lot.Id ||
+                    !string.Equals(lot.ImportSource, "EXCEL", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"{label}: every purchase must have a verified Excel client before migrating selling history.");
+                }
+
+                clientByLotId.Add(lot.Id, clientsByCode[excelRow.ClientCode.Trim()].Id);
+            }
+
+            // Reject orphaned/cross-holding allocations instead of changing history.
+            if (sourceSales.Count == 0 || allocations.Any(a =>
+                    !lotsById.ContainsKey(a.StockPurchaseId) || !saleIds.Contains(a.StockSaleId)))
+            {
+                throw new InvalidOperationException($"{label}: inconsistent sale allocation references.");
+            }
+
+            var saleClientIds = new HashSet<int>();
+            foreach (var sale in sourceSales)
+            {
+                var parts = allocations.Where(a => a.StockSaleId == sale.Id).ToList();
+                if (parts.Count == 0 || sale.SellingQuantity <= 0 ||
+                    parts.Any(a => a.Quantity <= 0) ||
+                    parts.Sum(a => a.Quantity) != sale.SellingQuantity)
+                {
+                    throw new InvalidOperationException(
+                        $"{label}: sale {sale.Id} does not have complete FIFO allocations.");
+                }
+
+                foreach (var part in parts)
+                {
+                    var lot = lotsById[part.StockPurchaseId];
+                    if (lot.BuyingDate > sale.SellingDate ||
+                        part.BuyingDate != lot.BuyingDate || part.BuyingPrice != lot.BuyingPrice)
+                    {
+                        throw new InvalidOperationException(
+                            $"{label}: sale {sale.Id} has inconsistent purchase dates or prices.");
+                    }
+                }
+
+                var owners = parts.Select(a => clientByLotId[a.StockPurchaseId]).Distinct().ToList();
+                if (owners.Count != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"{label}: sale {sale.Id} contains allocations from multiple clients. Reconcile that sale manually.");
+                }
+                saleClientIds.Add(owners[0]);
+            }
+
+            if (lots.Any(lot => lot.BuyingQuantity <= 0 || allocations
+                    .Where(a => a.StockPurchaseId == lot.Id).Sum(a => a.Quantity) > lot.BuyingQuantity))
+            {
+                throw new InvalidOperationException($"{label}: allocated quantity exceeds a purchase quantity.");
+            }
+
+            // This migration intentionally keeps all historical sales on their
+            // original holding. If different sales belong to different clients,
+            // they need a separate verified sale migration, not an implicit split.
+            if (saleClientIds.Count != 1)
+                throw new InvalidOperationException($"{label}: historical sales belong to different clients. Reconcile them manually.");
+
+            int retainedClientId = saleClientIds.Single();
+            string symbol = source.Symbol.Trim().ToUpperInvariant();
+
+            if (existingHoldings.Any(h => h != source && h.PortfolioClientId == retainedClientId &&
+                    string.Equals(h.Symbol.Trim(), symbol, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException(
+                    $"{label}: a holding already exists for the client that owns its selling history. Merge the historical holdings separately.");
+            }
+
+            source.PortfolioClientId = retainedClientId;
+            source.UpdatedAtUtc = DateTime.UtcNow;
+
+            foreach (var group in lots.GroupBy(lot => clientByLotId[lot.Id]))
+            {
+                if (group.Key == retainedClientId)
+                    continue;
+
+                // Every allocated lot must remain with the original sales.
+                if (group.Any(lot => allocations.Any(a => a.StockPurchaseId == lot.Id)))
+                    throw new InvalidOperationException($"{label}: cannot move an allocated purchase to a different client.");
+
+                var target = existingHoldings.SingleOrDefault(h => h != source &&
+                    h.PortfolioClientId == group.Key &&
+                    string.Equals(h.Symbol.Trim(), symbol, StringComparison.OrdinalIgnoreCase));
+
+                if (target is not null && target.Id != 0 &&
+                    (await db.StockSales.AnyAsync(s => s.StockHoldingId == target.Id, ct) ||
+                     await db.StockSaleAllocations.AnyAsync(a => a.StockPurchase.StockHoldingId == target.Id, ct)))
+                {
+                    throw new InvalidOperationException(
+                        $"{label}: destination holding {target.Id} has selling history. Reconcile before merging.");
+                }
+
+                if (target is null)
+                {
+                    var firstLot = group.OrderBy(p => p.BuyingDate).ThenBy(p => p.SerialNo).ThenBy(p => p.Id).First();
+                    var firstRow = excelRowsBySerial[firstLot.ExcelSerialNo!.Value];
+                    target = new StockHolding
+                    {
+                        UserId = userId,
+                        PortfolioClientId = group.Key,
+                        Symbol = symbol,
+                        Exchange = firstRow.Exchange,
+                        CompanyName = source.CompanyName ?? firstRow.CompanyName,
+                        InstrumentKey = firstRow.InstrumentKey ??
+                            (string.Equals(source.Exchange, firstRow.Exchange, StringComparison.OrdinalIgnoreCase)
+                                ? source.InstrumentKey : null),
+                        BuyingDate = firstLot.BuyingDate,
+                        BuyingQuantity = 0m,
+                        BuyingPrice = 0m,
+                        CreatedAtUtc = DateTime.UtcNow,
+                        UpdatedAtUtc = DateTime.UtcNow
+                    };
+                    db.StockHoldings.Add(target);
+                    existingHoldings.Add(target);
+                    newlyCreatedHoldings++;
+                }
+
+                foreach (var lot in group)
+                    lot.StockHolding = target;
+
+                db.ChangeTracker.DetectChanges();
+                HoldingAggregationService.Recalculate(target);
+                target.UpdatedAtUtc = DateTime.UtcNow;
+            }
+
+            db.ChangeTracker.DetectChanges();
+            HoldingAggregationService.Recalculate(source);
+            source.UpdatedAtUtc = DateTime.UtcNow;
+
+            foreach (var lot in lots)
+            {
+                movedSerials.Add(lot.ExcelSerialNo!.Value);
+                reconciledExistingPurchases++;
+            }
+        }
+
         // Reconcile historical rows and client changes for existing Excel purchases.
-        // This is safe ONLY if their legacy holding has no sales.
+        // Remaining individual reassignments must have no selling history.
+        // Legacy holdings with verifiable sales were handled above.
         // Manual purchases without ExcelSerialNo stay unassigned; never guess.
         foreach (var row in rows)
         {
