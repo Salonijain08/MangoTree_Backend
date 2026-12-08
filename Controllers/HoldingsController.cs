@@ -82,7 +82,7 @@ public sealed class HoldingsController(
 
         return item is null
             ? NotFound()
-            : Ok(item.ToResponse());
+            : Ok(item.ToResponse() with { PortfolioClientId = item.PortfolioClientId });
     }
 
 
@@ -114,7 +114,7 @@ public sealed class HoldingsController(
         {
             symbol = TradingSymbols.Normalize(
                 request.Symbol,
-                request.Exchange);
+                request.Exchange).Trim().ToUpperInvariant();
         }
         catch (MarketDataException ex)
         {
@@ -123,6 +123,14 @@ public sealed class HoldingsController(
 
 
         var userId = User.GetUserId();
+        var clientCode = (request.ClientCode ?? "").Trim().ToUpperInvariant();
+        if (clientCode.Length is < 1 or > 40)
+            return BadRequest(new { message = "Client Code is required (1-40 characters)." });
+
+        var client = await db.PortfolioClients.SingleOrDefaultAsync(x =>
+            x.UserId == userId && x.ClientCode == clientCode);
+        if (client is null)
+            return BadRequest(new { message = $"Client Code '{clientCode}' is not registered." });
 
         var exchange = request.Exchange
             .Trim()
@@ -136,8 +144,8 @@ public sealed class HoldingsController(
         var existing = await Owned()
             .SingleOrDefaultAsync(
                 x =>
-                    x.Symbol == symbol &&
-                    x.Exchange == exchange);
+                    x.Symbol.Trim().ToUpper() == symbol &&
+                    x.PortfolioClientId == client.Id);
 
 
         // =====================================================
@@ -202,8 +210,8 @@ public sealed class HoldingsController(
             // Update instrument key if provided
             // -------------------------------------------------
 
-            if (!string.IsNullOrWhiteSpace(
-                    request.InstrumentKey))
+            if (string.Equals(existing.Exchange, exchange, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(request.InstrumentKey))
             {
                 existing.InstrumentKey =
                     request.InstrumentKey.Trim();
@@ -231,7 +239,7 @@ public sealed class HoldingsController(
 
 
             return Ok(
-                existing.ToResponse());
+                existing.ToResponse() with { PortfolioClientId = existing.PortfolioClientId });
         }
 
 
@@ -241,6 +249,8 @@ public sealed class HoldingsController(
 
         var item = new StockHolding
         {
+            PortfolioClientId = client.Id,
+            PortfolioClient = client,
             UserId =
                 userId,
 
@@ -315,7 +325,7 @@ public sealed class HoldingsController(
         return CreatedAtAction(
             nameof(Get),
             new { id = item.Id },
-            item.ToResponse());
+            item.ToResponse() with { PortfolioClientId = item.PortfolioClientId });
     }
 
 
@@ -325,178 +335,129 @@ public sealed class HoldingsController(
 
     [HttpPut("{id:int}")]
     public async Task<IActionResult> Update(
-        int id,
-        UpdateHoldingRequest request)
+        int id, UpdateHoldingRequest request, CancellationToken ct)
     {
-        var item = await Owned()
-            .SingleOrDefaultAsync(
-                x => x.Id == id);
+        var userId = User.GetUserId();
+        await using var transaction = await db.Database.BeginTransactionAsync(
+            System.Data.IsolationLevel.Serializable, ct);
 
+        var item = await Owned().SingleOrDefaultAsync(x => x.Id == id, ct);
+        if (item is null) return NotFound();
 
-        if (item is null)
+        var targetClientId = request.PortfolioClientId ?? item.PortfolioClientId;
+        PortfolioClient? targetClient = null;
+        if (targetClientId.HasValue)
         {
-            return NotFound();
+            targetClient = await db.PortfolioClients.SingleOrDefaultAsync(x =>
+                x.Id == targetClientId.Value && x.UserId == userId, ct);
+            if (targetClient is null)
+                return BadRequest(new { message = "Invalid portfolio client." });
         }
 
-
-        var error = ValidateHolding(
-            request.BuyingQuantity,
-            request.BuyingPrice);
-
-
-        if (error is not null)
-        {
-            return BadRequest(
-                new
-                {
-                    message = error
-                });
-        }
-
-
-        // -----------------------------------------------------
-        // Multiple purchases cannot be edited as one holding
-        // -----------------------------------------------------
-
-        if (item.Purchases.Count > 1)
-        {
-            return BadRequest(
-                new
-                {
-                    message =
-                        "This holding contains multiple buying transactions. " +
-                        "Add new purchases through the Excel sync so the buying " +
-                        "history and average price remain accurate."
-                });
-        }
-
+        var error = ValidateHolding(request.BuyingQuantity, request.BuyingPrice);
+        if (error is not null) return BadRequest(new { message = error });
 
         string symbol;
-
         try
         {
-            symbol = TradingSymbols.Normalize(
-                request.Symbol,
-                request.Exchange);
+            symbol = TradingSymbols.Normalize(request.Symbol, request.Exchange)
+                .Trim().ToUpperInvariant();
         }
-        catch (MarketDataException ex)
+        catch (MarketDataException ex) { return PriceError(ex); }
+        var exchange = request.Exchange.Trim().ToUpperInvariant();
+
+        if (item.Sales.Count > 0 || await db.StockSaleAllocations.AnyAsync(x =>
+            x.StockPurchase.StockHoldingId == item.Id, ct))
+            return Conflict(new { message = "This holding has selling history. FIFO reconciliation is required before editing or transferring it." });
+
+        var matches = await Owned().Where(x =>
+            x.Id != item.Id && x.PortfolioClientId == targetClientId &&
+            x.Symbol.Trim().ToUpper() == symbol).ToListAsync(ct);
+        if (matches.Count > 1)
+            return Conflict(new { message = "The target client has duplicate holdings for this symbol." });
+        var target = matches.SingleOrDefault();
+
+        if (item.PortfolioClientId != targetClientId)
         {
-            return PriceError(ex);
+            // Client-only transfer must not rewrite the original purchase lots.
+            if (!string.Equals(item.Symbol.Trim(), symbol, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(item.Exchange.Trim(), exchange, StringComparison.OrdinalIgnoreCase) ||
+                item.BuyingDate != request.BuyingDate ||
+                item.BuyingQuantity != request.BuyingQuantity ||
+                item.BuyingPrice != request.BuyingPrice)
+                return BadRequest(new { message = "Change only the client when transferring a holding; keep the original buying details and exchange unchanged." });
+            if (item.Purchases.Count == 0)
+                return Conflict(new { message = "Purchase history is missing." });
+
+            if (target is null)
+            {
+                item.PortfolioClientId = targetClientId;
+                item.PortfolioClient = targetClient;
+                item.UpdatedAtUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
+                return Ok(item.ToResponse() with { PortfolioClientId = item.PortfolioClientId });
+            }
+
+            if (target.Sales.Count > 0 || await db.StockSaleAllocations.AnyAsync(x =>
+                x.StockPurchase.StockHoldingId == target.Id, ct))
+                return Conflict(new { message = "Target holding has selling history. FIFO reconciliation is required before merging." });
+
+            foreach (var lot in item.Purchases.ToList())
+                lot.StockHolding = target;
+            db.ChangeTracker.DetectChanges();
+            HoldingAggregationService.Recalculate(target);
+            target.UpdatedAtUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            db.StockHoldings.Remove(item);
+            await db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+            return Ok(target.ToResponse() with { PortfolioClientId = target.PortfolioClientId });
         }
 
+        if (item.Purchases.Count > 1)
+            return BadRequest(new { message = "This holding contains multiple buying transactions. Edit individual purchases separately." });
+        if (target is not null)
+            return Conflict(new { message = "This client already has a holding for this symbol." });
 
-        var exchange = request.Exchange
-            .Trim()
-            .ToUpperInvariant();
-
-
-        // =====================================================
-        // CLEAR CACHED PRICES IF SYMBOL / EXCHANGE CHANGES
-        // =====================================================
-
-        if (
-            item.Symbol != symbol ||
-            item.Exchange != exchange)
+        if (item.Symbol != symbol || item.Exchange != exchange)
         {
             item.LatestTradePrice = null;
-
             item.LatestTradePriceTimeUtc = null;
-
             item.LatestTradePriceFetchedAtUtc = null;
-
             item.LatestClosingPrice = null;
-
             item.ClosingPriceDate = null;
-
             item.ClosingPriceSource = null;
-
             item.ClosingPriceFetchedAtUtc = null;
         }
+        item.Symbol = symbol;
+        item.Exchange = exchange;
+        item.CompanyName = request.CompanyName?.Trim();
+        item.InstrumentKey = request.InstrumentKey?.Trim();
 
-
-        item.Symbol =
-            symbol;
-
-        item.Exchange =
-            exchange;
-
-        item.CompanyName =
-            request.CompanyName?.Trim();
-
-        item.InstrumentKey =
-            request.InstrumentKey?.Trim();
-
-
-        // =====================================================
-        // GET EXISTING PURCHASE
-        // =====================================================
-
-        var purchase =
-            item.Purchases.SingleOrDefault();
-
-
-        // =====================================================
-        // CREATE PURCHASE IF NONE EXISTS
-        // =====================================================
-
+        var purchase = item.Purchases.SingleOrDefault();
         if (purchase is null)
         {
             purchase = new StockPurchase
             {
-                UserId =
-                    item.UserId,
-
-                StockHoldingId =
-                    item.Id,
-
-                SerialNo =
-                    await GetNextSerialNo(
-                        item.UserId),
-
-                // Manual update
+                UserId = userId,
+                StockHolding = item,
+                SerialNo = await GetNextSerialNo(userId),
                 ExcelSerialNo = null,
-
                 ImportSource = "MANUAL"
             };
-
-
-            item.Purchases.Add(
-                purchase);
-
-            db.StockPurchases.Add(
-                purchase);
+            item.Purchases.Add(purchase);
+            db.StockPurchases.Add(purchase);
         }
-
-
-        // =====================================================
-        // UPDATE PURCHASE DETAILS
-        // =====================================================
-
-        purchase.BuyingDate =
-            request.BuyingDate;
-
-        purchase.BuyingQuantity =
-            request.BuyingQuantity;
-
-        purchase.BuyingPrice =
-            request.BuyingPrice;
-
-
-        // =====================================================
-        // RECALCULATE HOLDING
-        // =====================================================
-
-        HoldingAggregationService.Recalculate(
-            item);
-
-
-        await db.SaveChangesAsync();
-
-
-        return Ok(
-            item.ToResponse());
+        purchase.BuyingDate = request.BuyingDate;
+        purchase.BuyingQuantity = request.BuyingQuantity;
+        purchase.BuyingPrice = request.BuyingPrice;
+        HoldingAggregationService.Recalculate(item);
+        item.UpdatedAtUtc = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return Ok(item.ToResponse() with { PortfolioClientId = item.PortfolioClientId });
     }
-
 
     // =========================================================
     // DELETE HOLDING
@@ -756,7 +717,7 @@ public sealed class HoldingsController(
     {
         await using var transaction =
             await db.Database
-                .BeginTransactionAsync(ct);
+                .BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct);
 
 
         var userId =
@@ -781,18 +742,102 @@ public sealed class HoldingsController(
         //
         // =====================================================
 
-        var existingExcelSerials =
-            (
-                await db.StockPurchases
-                    .Where(x =>
-                        x.UserId == userId &&
-                        x.ExcelSerialNo.HasValue)
-                    .Select(x =>
-                        x.ExcelSerialNo!.Value)
-                    .ToListAsync(ct)
-            )
-            .ToHashSet();
+        if (rows.GroupBy(x => x.SerialNo).Any(g => g.Count() > 1))
+            throw new InvalidOperationException("Excel contains duplicate serial numbers.");
 
+        // Validate all client codes BEFORE writing anything. No partial imports.
+        var clientsByCode = (await db.PortfolioClients.AsNoTracking()
+                .Where(x => x.UserId == userId)
+                .ToListAsync(ct))
+            .ToDictionary(x => x.ClientCode.Trim().ToUpperInvariant(),
+                StringComparer.OrdinalIgnoreCase);
+
+        foreach (var code in rows.Select(x => x.ClientCode.Trim()).Distinct(StringComparer.OrdinalIgnoreCase))
+            if (!clientsByCode.ContainsKey(code))
+                throw new InvalidOperationException(
+                    $"Client Code '{code}' is not registered. Add it in User Details before syncing.");
+
+        // Excel Serial No identifies one purchase across all clients.
+        var previousImports = await db.StockPurchases
+            .Include(x => x.StockHolding)
+            .Where(x => x.UserId == userId && x.ExcelSerialNo.HasValue)
+            .ToListAsync(ct);
+        var importsBySerial = previousImports.ToDictionary(x => x.ExcelSerialNo!.Value);
+
+        // Detect older imports created before ExcelSerialNo was introduced.
+        // Never count the same purchase twice, or relabel MANUAL trades as Excel.
+        var untaggedLegacyPurchases = await db.StockPurchases
+            .Include(x => x.StockHolding)
+            .Where(x => x.UserId == userId && !x.ExcelSerialNo.HasValue &&
+                x.StockHolding.PortfolioClientId == null)
+            .ToListAsync(ct);
+        foreach (var row in rows)
+        {
+            if (importsBySerial.ContainsKey(row.SerialNo)) continue;
+            var candidates = untaggedLegacyPurchases.Where(p =>
+                p.SerialNo == row.SerialNo &&
+                p.StockHolding.Symbol == row.Symbol &&
+                p.BuyingDate == row.BuyingDate &&
+                p.BuyingQuantity == row.BuyingQuantity &&
+                p.BuyingPrice == row.BuyingPrice).ToList();
+
+            if (candidates.Count > 1 || candidates.Any(p =>
+                    !string.Equals(p.ImportSource, "EXCEL", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException(
+                    $"Excel Serial {row.SerialNo} resembles an existing untagged/manual purchase. " +
+                    "Review it before syncing to avoid duplicate buying transactions.");
+            if (candidates.Count == 1)
+            {
+                // Original source positively identifies this older row as Excel.
+                var previous = candidates[0];
+                previous.ExcelSerialNo = row.SerialNo;
+                importsBySerial.Add(row.SerialNo, previous);
+            }
+        }
+
+        var existingExcelSerials = importsBySerial.Keys.ToHashSet();
+        var movedSerials = new HashSet<int>();
+        var affectedSources = new HashSet<StockHolding>();
+        var reassignedPurchases = 0;
+        var usedDisplaySerials = (await db.StockPurchases
+            .Where(x => x.UserId == userId)
+            .Select(x => x.SerialNo)
+            .ToListAsync(ct)).ToHashSet();
+        var nextDisplaySerial = usedDisplaySerials.Count == 0 ? 1 : usedDisplaySerials.Max() + 1;
+
+        // Validate previously imported Excel rows before any reassignment.
+        // These purchases are the authoritative ledger; never duplicate them.
+        foreach (var row in rows)
+        {
+            if (!importsBySerial.TryGetValue(row.SerialNo, out var previous))
+                continue;
+
+            var oldHolding = previous.StockHolding;
+
+            // Compare field by field and report the actual difference.
+            // Do NOT silently overwrite an already imported purchase.
+            var differences = new List<string>();
+            if (!string.Equals(oldHolding.Symbol?.Trim(), row.Symbol?.Trim(),
+                    StringComparison.OrdinalIgnoreCase))
+                differences.Add($"Symbol (DB='{oldHolding.Symbol}', Excel='{row.Symbol}')");
+            if (previous.BuyingDate != row.BuyingDate)
+                differences.Add($"BuyingDate (DB={previous.BuyingDate:yyyy-MM-dd}, Excel={row.BuyingDate:yyyy-MM-dd})");
+            if (previous.BuyingQuantity != row.BuyingQuantity)
+                differences.Add($"BuyingQuantity (DB={previous.BuyingQuantity}, Excel={row.BuyingQuantity})");
+            if (previous.BuyingPrice != row.BuyingPrice)
+                differences.Add($"BuyingPrice (DB={previous.BuyingPrice}, Excel={row.BuyingPrice})");
+
+            if (differences.Count > 0)
+                throw new InvalidOperationException(
+                    $"Excel Serial {row.SerialNo} differs: {string.Join("; ", differences)}. " +
+                    "No purchase was changed. Verify the OneDrive Excel source and date format.");
+
+
+        }
+
+        // Client + Symbol identifies one holding regardless of the Excel exchange.
+        // Market quote still uses the holding's existing exchange (first import wins).
+        // This does NOT guarantee cross-exchange prices are equivalent.
 
         // =====================================================
         // LOAD EXISTING HOLDINGS + PURCHASES
@@ -807,11 +852,86 @@ public sealed class HoldingsController(
                 .ToListAsync(ct);
 
 
+        // Fail safely when older records already contain multiple holding rows
+        // for the same client + symbol. They need a dedicated merge because
+        // their sale history and price caches must be checked first.
+        var duplicateGroup = existingHoldings
+            .Where(x => x.PortfolioClientId.HasValue)
+            .GroupBy(x => new { x.PortfolioClientId, Symbol = x.Symbol.Trim().ToUpperInvariant() })
+            .FirstOrDefault(g => g.Count() > 1);
+        if (duplicateGroup is not null)
+            throw new InvalidOperationException(
+                $"Existing holdings for client ID {duplicateGroup.Key.PortfolioClientId} " +
+                $"and symbol '{duplicateGroup.Key.Symbol}' are split across multiple rows. " +
+                "They must be merged safely before syncing (sale allocations may exist).");
+
         var imported = 0;
-
         var skipped = 0;
-
         var newlyCreatedHoldings = 0;
+        var reconciledExistingPurchases = 0;
+
+        // Reconcile historical rows and client changes for existing Excel purchases.
+        // This is safe ONLY if their legacy holding has no sales.
+        // Manual purchases without ExcelSerialNo stay unassigned; never guess.
+        foreach (var row in rows)
+        {
+            if (!importsBySerial.TryGetValue(row.SerialNo, out var purchase)) continue;
+            var oldHolding = purchase.StockHolding;
+            int clientId = clientsByCode[row.ClientCode.Trim()].Id;
+            if (oldHolding.PortfolioClientId == clientId) continue;
+            var wasLegacy = !oldHolding.PortfolioClientId.HasValue;
+
+            if (await db.StockSales.AnyAsync(x => x.StockHoldingId == oldHolding.Id, ct) ||
+                await db.StockSaleAllocations.AnyAsync(x => x.StockPurchase.StockHoldingId == oldHolding.Id, ct))
+                throw new InvalidOperationException(
+                    $"Excel Serial {row.SerialNo} is in a holding with selling history. " +
+                    "FIFO sale allocations require manual client-by-client migration.");
+
+            var target = existingHoldings.SingleOrDefault(x =>
+                x.PortfolioClientId == clientId &&
+                string.Equals(x.Symbol.Trim(), row.Symbol.Trim(), StringComparison.OrdinalIgnoreCase));
+
+            if (target is null)
+            {
+                target = new StockHolding
+                {
+                    UserId = userId,
+                    PortfolioClientId = clientId,
+                    Symbol = row.Symbol.Trim().ToUpperInvariant(),
+                    Exchange = row.Exchange,
+                    CompanyName = oldHolding.CompanyName ?? row.CompanyName,
+                    InstrumentKey = row.InstrumentKey,
+                    BuyingDate = row.BuyingDate,
+                    BuyingQuantity = 0m,
+                    BuyingPrice = 0m,
+                    CreatedAtUtc = DateTime.UtcNow,
+                    UpdatedAtUtc = DateTime.UtcNow
+                };
+                db.StockHoldings.Add(target);
+                existingHoldings.Add(target);
+                newlyCreatedHoldings++;
+            }
+
+            if (target.Id != 0 &&
+                (await db.StockSales.AnyAsync(x => x.StockHoldingId == target.Id, ct) ||
+                 await db.StockSaleAllocations.AnyAsync(x => x.StockPurchase.StockHoldingId == target.Id, ct)))
+                throw new InvalidOperationException(
+                    $"Excel Serial {row.SerialNo} cannot be moved: target holding has selling history.");
+
+            purchase.StockHolding = target;
+            db.ChangeTracker.DetectChanges();
+            affectedSources.Add(oldHolding);
+            movedSerials.Add(row.SerialNo);
+            HoldingAggregationService.Recalculate(target);
+            target.UpdatedAtUtc = DateTime.UtcNow;
+            if (oldHolding.Purchases.Count > 0)
+            {
+                HoldingAggregationService.Recalculate(oldHolding);
+                oldHolding.UpdatedAtUtc = DateTime.UtcNow;
+            }
+            if (wasLegacy) reconciledExistingPurchases++;
+            else reassignedPurchases++;
+        }
 
 
         // =====================================================
@@ -830,7 +950,7 @@ public sealed class HoldingsController(
             if (existingExcelSerials.Contains(
                     row.SerialNo))
             {
-                skipped++;
+                if (!movedSerials.Contains(row.SerialNo)) skipped++;
 
                 continue;
             }
@@ -840,7 +960,7 @@ public sealed class HoldingsController(
             // FIND SAME HOLDING
             // =================================================
             //
-            // Same Symbol + Exchange = same holding
+            // Same Client + Symbol = same holding; exchange is not a grouping key
             //
             // =================================================
 
@@ -848,10 +968,8 @@ public sealed class HoldingsController(
                 existingHoldings
                     .SingleOrDefault(
                         x =>
-                            x.Symbol ==
-                                row.Symbol &&
-                            x.Exchange ==
-                                row.Exchange);
+                            x.PortfolioClientId == clientsByCode[row.ClientCode.Trim()].Id &&
+                             string.Equals(x.Symbol.Trim(), row.Symbol.Trim(), StringComparison.OrdinalIgnoreCase));
 
 
             // =================================================
@@ -862,11 +980,12 @@ public sealed class HoldingsController(
             {
                 holding = new StockHolding
                 {
+                    PortfolioClientId = clientsByCode[row.ClientCode.Trim()].Id,
                     UserId =
                         userId,
 
                     Symbol =
-                        row.Symbol,
+                        row.Symbol.Trim().ToUpperInvariant(),
 
                     Exchange =
                         row.Exchange,
@@ -926,6 +1045,14 @@ public sealed class HoldingsController(
             // CREATE PURCHASE HISTORY
             // =================================================
 
+            // Reserve unique display serial. Keep Excel serial separately.
+            var displaySerial = row.SerialNo;
+            if (!usedDisplaySerials.Add(displaySerial))
+            {
+                while (!usedDisplaySerials.Add(nextDisplaySerial)) nextDisplaySerial++;
+                displaySerial = nextDisplaySerial++;
+            }
+
             var purchase = new StockPurchase
             {
                 UserId =
@@ -936,7 +1063,7 @@ public sealed class HoldingsController(
                 // -------------------------------------------------
 
                 SerialNo =
-                    row.SerialNo,
+                    displaySerial,
 
                 // -------------------------------------------------
                 // Excel sync identifier
@@ -997,60 +1124,29 @@ public sealed class HoldingsController(
         }
 
 
-        // =====================================================
-        // NO NEW PURCHASES
-        // =====================================================
-
-        if (imported == 0)
+        // Persist foreign-key moves before deleting empty source holdings.
+        await db.SaveChangesAsync(ct);
+        var removedEmptyHoldings = 0;
+        foreach (var source in affectedSources)
         {
-            await transaction.CommitAsync(
-                ct);
-
-
-            return new
+            if (source.Purchases.Count == 0)
             {
-                message =
-                    "Excel sync completed. " +
-                    "No new stock purchases were found.",
-
-                imported = 0,
-
-                skipped,
-
-                newlyCreatedHoldings = 0,
-
-                totalRowsRead =
-                    rows.Count
-            };
+                db.StockHoldings.Remove(source);
+                removedEmptyHoldings++;
+            }
         }
-
-
-        // =====================================================
-        // SAVE DATABASE
-        // =====================================================
-
-        await db.SaveChangesAsync(
-            ct);
-
-
-        await transaction.CommitAsync(
-            ct);
-
-
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
         return new
         {
-            message =
-                $"{imported} new stock purchase(s) " +
-                "imported successfully.",
-
+            message = $"Excel sync completed. {imported} imported, {reassignedPurchases} reassigned.",
             imported,
-
+            reconciledExistingPurchases,
+            reassignedPurchases,
+            removedEmptyHoldings,
             skipped,
-
             newlyCreatedHoldings,
-
-            totalRowsRead =
-                rows.Count
+            totalRowsRead = rows.Count
         };
     }
 
@@ -1161,8 +1257,10 @@ public sealed class HoldingsController(
     private IQueryable<StockHolding> Owned()
     {
         return db.StockHoldings
+            .Include(x => x.PortfolioClient)
             .Include(x =>
                 x.Sales)
+                .ThenInclude(x => x.Allocations)
             .Include(x =>
                 x.Purchases)
             .Where(x =>

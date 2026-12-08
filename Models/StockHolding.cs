@@ -6,6 +6,9 @@ public sealed class StockHolding
 {
     public int Id { get; set; }
     public int UserId { get; set; }
+    // Null only for historical/unassigned holdings.
+    public int? PortfolioClientId { get; set; }
+    public PortfolioClient? PortfolioClient { get; set; }
     public User User { get; set; } = null!;
     [MaxLength(30)] public string Symbol { get; set; } = string.Empty;
     [MaxLength(10)] public string Exchange { get; set; } = "NSE";

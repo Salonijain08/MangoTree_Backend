@@ -23,16 +23,15 @@ public sealed class HoldingsPriceService(
         DateOnly? requestedDate,
         bool syncClosing,
         int? holdingId,
-        CancellationToken ct)
+        CancellationToken ct,
+        int? portfolioClientId = null)
     {
         var now =
             clock.GetUtcNow()
                 .ToOffset(MarketClock.IndiaOffset);
 
         var today =
-            DateOnly.FromDateTime(
-                now.DateTime
-            );
+            DateOnly.FromDateTime(now.DateTime);
 
         var selected =
             requestedDate ?? today;
@@ -41,81 +40,65 @@ public sealed class HoldingsPriceService(
             selected < today;
 
 
-        // =========================================================
+        // =====================================================
         // DATE VALIDATION
-        // =========================================================
+        // =====================================================
 
         if (selected > today)
         {
             throw new MarketDataException(
                 "FUTURE_DATE",
-                "Select today or a previous date (IST)."
-            );
+                "Select today or a previous date (IST).");
         }
-
 
         if (
             historical &&
-            selected < MarketClock.FirstUdIfDate
-        )
+            selected < MarketClock.FirstUdIfDate)
         {
             throw new MarketDataException(
                 "UNSUPPORTED_DATE",
-                "Historical dates in this version start at 2024-07-08 (NSE UDiFF)."
-            );
+                "Historical dates in this version start at 2024-07-08 (NSE UDiFF).");
         }
-
 
         var canSync =
             now.TimeOfDay >=
             TimeSpan.FromHours(17);
 
-
         if (
             syncClosing &&
             !historical &&
-            !canSync
-        )
+            !canSync)
         {
             throw new MarketDataException(
                 "BEFORE_CLOSING_SYNC",
-                "Today's NSE closing sync is available after 5:00 PM IST."
-            );
+                "Today's NSE closing sync is available after 5:00 PM IST.");
         }
 
 
-        // =========================================================
+        // =====================================================
         // USER LOCK
-        // =========================================================
+        // =====================================================
 
         var gate =
             Locks[
                 (int)(
                     (uint)userId %
-                    (uint)Locks.Length
-                )
+                    (uint)Locks.Length)
             ];
-
 
         await gate.WaitAsync(ct);
 
-
         try
         {
-            // =====================================================
+            // =================================================
             // LOAD HOLDINGS
-            //
-            // IMPORTANT:
-            //
-            // Sales
-            //   -> Allocations
-            //
-            // are loaded so FIFO buying dates / quantities /
-            // short-term / long-term details can be returned.
-            // =====================================================
+            // =================================================
 
             var query =
                 db.StockHoldings
+
+                    .Include(x =>
+                        x.PortfolioClient)
 
                     .Include(x =>
                         x.Sales)
@@ -128,21 +111,36 @@ public sealed class HoldingsPriceService(
 
                     .Where(x =>
                         x.UserId == userId &&
-                        x.BuyingDate <= selected
-                    );
+                        x.BuyingDate <= selected);
 
+
+            // =================================================
+            // FILTER BY HOLDING ID
+            // =================================================
 
             if (holdingId is { } id)
             {
                 query =
                     query.Where(x =>
-                        x.Id == id
-                    );
+                        x.Id == id);
             }
 
 
-            var holdings =
+            // =================================================
+            // FILTER BY PORTFOLIO CLIENT
+            // =================================================
+
+            if (portfolioClientId is { } clientId)
+            {
+                query =
+                    query.Where(x =>
+                        x.PortfolioClientId == clientId);
+            }
+
+
+            var allHoldings =
                 await query
+
                     .OrderByDescending(x =>
                         x.BuyingDate)
 
@@ -152,108 +150,123 @@ public sealed class HoldingsPriceService(
                     .ToListAsync(ct);
 
 
-            // =====================================================
+            // =================================================
+            // NEW CHANGE:
+            // EXCLUDE FULLY SOLD HOLDINGS
+            // =================================================
+            //
+            // Only holdings with remaining quantity > 0
+            // are included in the response.
+            //
+            // Use the existing HoldingMapper to calculate
+            // remaining quantity for the selected date.
+            //
+            // This preserves historical date and FIFO logic.
+            //
+            // Fully sold holdings will not be sent for
+            // unnecessary market price fetching.
+            //
+            // No database records are deleted.
+            //
+            // =================================================
+
+            var holdings = allHoldings
+
+                .Where(holding =>
+                {
+                    var response =
+                        holding.ToResponse(
+                            selected,
+                            historical,
+                            null,
+                            "UNAVAILABLE",
+                            null);
+
+                    return response.RemainingQuantity > 0m;
+                })
+
+                .ToList();
+
+
+            // =================================================
             // NSE DAILY PRICES
-            // =====================================================
+            // =================================================
 
             IReadOnlyDictionary<
                 string,
                 StockClosingPrice
             >? daily = null;
 
-
             MarketDataException?
                 dailyError = null;
 
 
             if (
-                holdings.Any(
-                    x =>
-                        x.Exchange
-                            .Trim()
-                            .Equals(
-                                "NSE",
-                                StringComparison.OrdinalIgnoreCase
-                            )
-                )
+                holdings.Any(x =>
+                    x.Exchange
+                        .Trim()
+                        .Equals(
+                            "NSE",
+                            StringComparison.OrdinalIgnoreCase))
                 &&
                 (
                     historical ||
                     syncClosing
-                )
-            )
+                ))
             {
                 try
                 {
                     daily =
                         await nse.GetDateAsync(
                             selected,
-                            ct
-                        );
+                            ct);
                 }
-                catch (
-                    MarketDataException ex
-                )
+                catch (MarketDataException ex)
                 {
-                    dailyError =
-                        ex;
+                    dailyError = ex;
                 }
             }
 
 
-            // =====================================================
-            // PROCESS HOLDINGS
-            // =====================================================
+            // =================================================
+            // PROCESS ACTIVE HOLDINGS ONLY
+            // =================================================
 
             var errors =
                 new List<PriceIssue>();
 
-
             var items =
                 new List<HoldingResponse>();
 
-
-            var synced =
-                0;
+            var synced = 0;
 
 
-            foreach (
-                var holding
-                in holdings
-            )
+            foreach (var holding in holdings)
             {
                 ct.ThrowIfCancellationRequested();
 
-
-                PriceQuote?
-                    quote = null;
-
+                PriceQuote? quote = null;
 
                 var status =
                     "UNAVAILABLE";
 
-
-                string?
-                    message = null;
-
+                string? message = null;
 
                 try
                 {
                     var symbol =
                         TradingSymbols.Normalize(
                             holding.Symbol,
-                            holding.Exchange
-                        );
+                            holding.Exchange);
 
 
-                    // =================================================
+                    // =========================================
                     // HISTORICAL / MANUAL CLOSE SYNC
-                    // =================================================
+                    // =========================================
 
                     if (
                         historical ||
-                        syncClosing
-                    )
+                        syncClosing)
                     {
                         MarketDataException?
                             error = null;
@@ -264,38 +277,31 @@ public sealed class HoldingsPriceService(
                                 .Trim()
                                 .Equals(
                                     "NSE",
-                                    StringComparison.OrdinalIgnoreCase
-                                )
-                        )
+                                    StringComparison.OrdinalIgnoreCase))
                         {
                             error =
                                 new MarketDataException(
                                     "UNSUPPORTED_EXCHANGE",
-                                    "Official closing prices in this version support NSE EQ shares only."
-                                );
+                                    "Official closing prices in this version support NSE EQ shares only.");
                         }
-                        else if (
-                            dailyError
-                            is not null
-                        )
+
+                        else if (dailyError is not null)
                         {
-                            error =
-                                dailyError;
+                            error = dailyError;
                         }
+
                         else if (
                             daily is null ||
                             !daily.TryGetValue(
                                 symbol,
-                                out var row
-                            )
-                        )
+                                out var row))
                         {
                             error =
                                 new MarketDataException(
                                     "NSE_SYMBOL_NOT_FOUND",
-                                    $"No NSE EQ closing price for {symbol} on {selected:yyyy-MM-dd}."
-                                );
+                                    $"No NSE EQ closing price for {symbol} on {selected:yyyy-MM-dd}.");
                         }
+
                         else
                         {
                             quote =
@@ -304,34 +310,30 @@ public sealed class HoldingsPriceService(
                                     row.PriceDate,
                                     "NSE_BHAVCOPY",
                                     null,
-                                    row.FetchedAtUtc
-                                );
+                                    row.FetchedAtUtc);
 
-
-                            status =
-                                "FINAL";
-
+                            status = "FINAL";
 
                             synced++;
 
+
+                            // =================================
+                            // SAVE TODAY'S CLOSING PRICE
+                            // =================================
 
                             if (!historical)
                             {
                                 holding.LatestClosingPrice =
                                     row.ClosingPrice;
 
-
                                 holding.ClosingPriceDate =
                                     row.PriceDate;
-
 
                                 holding.ClosingPriceSource =
                                     "NSE_BHAVCOPY";
 
-
                                 holding.ClosingPriceFetchedAtUtc =
                                     row.FetchedAtUtc;
-
 
                                 holding.UpdatedAtUtc =
                                     now.UtcDateTime;
@@ -339,73 +341,70 @@ public sealed class HoldingsPriceService(
                         }
 
 
+                        // =====================================
+                        // HANDLE NSE PRICE ERRORS
+                        // =====================================
+
                         if (error is not null)
                         {
                             message =
                                 error.Message;
-
 
                             errors.Add(
                                 new PriceIssue(
                                     holding.Id,
                                     holding.Symbol,
                                     error.Code,
-                                    error.Message
-                                )
-                            );
+                                    error.Message));
                         }
                     }
 
 
-                    // =================================================
+                    // =========================================
                     // TODAY / LATEST PRICE
-                    // =================================================
+                    // =========================================
 
                     if (
                         !historical &&
-                        quote is null
-                    )
+                        quote is null)
                     {
                         // Manual NSE close has priority.
 
                         var saved =
                             HoldingMapper.SavedQuote(
                                 holding,
-                                today
-                            );
+                                today);
 
 
                         if (
                             saved?.Source ==
-                            "NSE_BHAVCOPY"
-                        )
+                            "NSE_BHAVCOPY")
                         {
-                            quote =
-                                saved;
+                            quote = saved;
 
-
-                            status =
-                                "FINAL";
+                            status = "FINAL";
                         }
+
                         else
                         {
                             try
                             {
+                                // =============================
+                                // FETCH LATEST MARKET PRICE
+                                // =============================
+
                                 quote =
                                     await yahoo
                                         .GetLatestTradeAsync(
                                             holding,
-                                            ct
-                                        );
+                                            ct);
 
 
                                 holding.LatestTradePrice =
                                     quote.Price;
 
-
                                 holding.LatestTradePriceTimeUtc =
                                     quote.QuoteTimeUtc;
-
 
                                 holding.LatestTradePriceFetchedAtUtc =
                                     quote.FetchedAtUtc;
@@ -416,18 +415,15 @@ public sealed class HoldingsPriceService(
                                         ? "LAST_TRADE"
                                         : "LATEST_AVAILABLE";
                             }
-                            catch (
-                                MarketDataException ex
-                            )
+
+                            catch (MarketDataException ex)
                             {
                                 errors.Add(
                                     new PriceIssue(
                                         holding.Id,
                                         holding.Symbol,
                                         ex.Code,
-                                        ex.Message
-                                    )
-                                );
+                                        ex.Message));
 
 
                                 message =
@@ -438,8 +434,7 @@ public sealed class HoldingsPriceService(
                                           ex.Message;
 
 
-                                quote =
-                                    saved;
+                                quote = saved;
 
 
                                 status =
@@ -450,70 +445,74 @@ public sealed class HoldingsPriceService(
                         }
                     }
                 }
-                catch (
-                    MarketDataException ex
-                )
+
+                catch (MarketDataException ex)
                 {
                     errors.Add(
                         new PriceIssue(
                             holding.Id,
                             holding.Symbol,
                             ex.Code,
-                            ex.Message
-                        )
-                    );
-
+                            ex.Message));
 
                     message =
                         ex.Message;
                 }
 
 
-                // =====================================================
-                // RESPONSE
+                // =============================================
+                // BUILD HOLDING RESPONSE
+                // =============================================
                 //
-                // HoldingMapper will build:
+                // Existing purchase history, sales history,
+                // FIFO allocations and profit/loss calculation
+                // are preserved.
                 //
-                // sales[]
-                //   fifoAllocations[]
-                //
-                // =====================================================
+                // =============================================
 
-                items.Add(
+                var response =
                     holding.ToResponse(
                         selected,
                         historical,
                         quote,
                         status,
-                        message
-                    )
-                );
+                        message);
+
+
+                // =============================================
+                // FINAL ACTIVE HOLDING VALIDATION
+                // =============================================
+                //
+                // Do not include zero remaining quantity
+                // holdings in the final API response.
+                //
+                // =============================================
+
+                if (response.RemainingQuantity > 0m)
+                {
+                    items.Add(response);
+                }
             }
 
 
-            // =====================================================
+            // =================================================
             // SAVE LATEST MARKET DATA
-            // =====================================================
+            // =================================================
 
             if (!historical)
             {
-                await db.SaveChangesAsync(
-                    ct
-                );
+                await db.SaveChangesAsync(ct);
             }
 
 
-            // =====================================================
+            // =================================================
             // RESPONSE SUMMARY
-            // =====================================================
+            // =================================================
 
             var failed =
                 errors
-                    .Select(x =>
-                        x.Id)
-
+                    .Select(x => x.Id)
                     .Distinct()
-
                     .Count();
 
 
@@ -524,8 +523,9 @@ public sealed class HoldingsPriceService(
 
 
             var summary =
-                holdings.Count == 0
-                    ? "No holdings for the selected date."
+                items.Count == 0
+
+                    ? "No active holdings for the selected date."
 
                     : historical
 
@@ -544,6 +544,10 @@ public sealed class HoldingsPriceService(
                             : "Latest available prices loaded. Today's manually synced NSE close takes priority.";
 
 
+            // =================================================
+            // FINAL RESPONSE
+            // =================================================
+
             return new HoldingsPriceResponse(
                 today,
                 selected,
@@ -554,9 +558,9 @@ public sealed class HoldingsPriceService(
                 synced,
                 failed,
                 errors,
-                items
-            );
+                items);
         }
+
         finally
         {
             gate.Release();

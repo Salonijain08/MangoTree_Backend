@@ -890,15 +890,17 @@ public static class HoldingMapper
 
             buyingDate,
 
-            // Main holding quantity = remaining quantity
-            remainingQuantity,
+// Total original shares purchased
+purchasedQuantity,
 
-            // Average buying price of remaining stocks
-            averageBuyingPrice,
+// Average buying price of remaining stocks
+averageBuyingPrice,
 
-            soldQuantity,
+// Total sold shares
+soldQuantity,
 
-            remainingQuantity,
+// Actual shares still held
+remainingQuantity,
 
             holding.ClosingPriceSource ==
                 "NSE_BHAVCOPY"
@@ -937,6 +939,9 @@ public static class HoldingMapper
             // =================================================
             // PURCHASES
             // =================================================
+
+            ClientCode = holding.PortfolioClient?.ClientCode,
+            ClientName = holding.PortfolioClient?.Name,
 
             Purchases =
                 purchaseResponses,

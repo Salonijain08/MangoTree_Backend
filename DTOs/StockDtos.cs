@@ -12,7 +12,8 @@ public record CreateHoldingRequest(
     string? InstrumentKey,
     DateOnly BuyingDate,
     decimal BuyingQuantity,
-    decimal BuyingPrice);
+    decimal BuyingPrice,
+    string? ClientCode = null);
 
 
 public record UpdateHoldingRequest(
@@ -22,7 +23,8 @@ public record UpdateHoldingRequest(
     string? InstrumentKey,
     DateOnly BuyingDate,
     decimal BuyingQuantity,
-    decimal BuyingPrice);
+    decimal BuyingPrice,
+    int? PortfolioClientId = null);
 
 
 // =========================================================
@@ -90,7 +92,8 @@ public sealed record SaleResponse(
     decimal SaleValue,
     decimal RealizedProfitLoss)
 {
-    public IReadOnlyCollection<SaleAllocationResponse> FifoAllocations
+    public IReadOnlyCollection<SaleAllocationResponse>
+        FifoAllocations
     {
         get;
         init;
@@ -125,6 +128,21 @@ public sealed record HoldingResponse(
     bool IsFullySold,
     IReadOnlyCollection<SaleResponse> Sales)
 {
+    // =====================================================
+    // CLIENT DETAILS
+    // =====================================================
+
+    public int? PortfolioClientId { get; init; }
+
+    public string? ClientCode { get; init; }
+
+    public string? ClientName { get; init; }
+
+
+    // =====================================================
+    // BUYING DETAILS
+    // =====================================================
+
     public decimal AverageBuyingPrice =>
         BuyingPrice;
 
@@ -221,6 +239,7 @@ public sealed record HoldingResponse(
 
 
     // Weighted average selling rate of all sold quantity
+
     public decimal? AverageSoldRate
     {
         get;

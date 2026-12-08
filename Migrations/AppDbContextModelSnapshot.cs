@@ -17,10 +17,9 @@ namespace StockPortfolio.Api.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
+                .HasAnnotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn)
                 .HasAnnotation("ProductVersion", "8.0.26")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
-
-            NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
             modelBuilder.Entity("StockPortfolio.Api.Models.NseBhavcopyImport", b =>
                 {
@@ -35,7 +34,7 @@ namespace StockPortfolio.Api.Migrations
 
                     b.HasKey("PriceDate");
 
-                    b.ToTable("NseBhavcopyImports");
+                    b.ToTable("NseBhavcopyImports", (string)null);
                 });
 
             modelBuilder.Entity("StockPortfolio.Api.Models.StockClosingPrice", b =>
@@ -64,16 +63,15 @@ namespace StockPortfolio.Api.Migrations
 
                     b.HasKey("Exchange", "Series", "PriceDate", "Symbol");
 
-                    b.ToTable("StockClosingPrices");
+                    b.ToTable("StockClosingPrices", (string)null);
                 });
 
             modelBuilder.Entity("StockPortfolio.Api.Models.StockHolding", b =>
                 {
                     b.Property<int>("Id")
                         .ValueGeneratedOnAdd()
-                        .HasColumnType("integer");
-
-                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+                        .HasColumnType("integer")
+                        .HasAnnotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn);
 
                     b.Property<DateOnly>("BuyingDate")
                         .HasColumnType("date");
@@ -141,16 +139,15 @@ namespace StockPortfolio.Api.Migrations
 
                     b.HasIndex("UserId");
 
-                    b.ToTable("StockHoldings");
+                    b.ToTable("StockHoldings", (string)null);
                 });
 
             modelBuilder.Entity("StockPortfolio.Api.Models.StockPurchase", b =>
                 {
                     b.Property<int>("Id")
                         .ValueGeneratedOnAdd()
-                        .HasColumnType("integer");
-
-                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+                        .HasColumnType("integer")
+                        .HasAnnotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn);
 
                     b.Property<DateOnly>("BuyingDate")
                         .HasColumnType("date");
@@ -189,16 +186,15 @@ namespace StockPortfolio.Api.Migrations
                     b.HasIndex("UserId", "SerialNo")
                         .IsUnique();
 
-                    b.ToTable("StockPurchases");
+                    b.ToTable("StockPurchases", (string)null);
                 });
 
             modelBuilder.Entity("StockPortfolio.Api.Models.StockSale", b =>
                 {
                     b.Property<int>("Id")
                         .ValueGeneratedOnAdd()
-                        .HasColumnType("integer");
-
-                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+                        .HasColumnType("integer")
+                        .HasAnnotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn);
 
                     b.Property<decimal?>("BuyPriceAtSale")
                         .HasPrecision(18, 4)
@@ -225,16 +221,15 @@ namespace StockPortfolio.Api.Migrations
 
                     b.HasIndex("StockHoldingId");
 
-                    b.ToTable("StockSales");
+                    b.ToTable("StockSales", (string)null);
                 });
 
             modelBuilder.Entity("StockPortfolio.Api.Models.User", b =>
                 {
                     b.Property<int>("Id")
                         .ValueGeneratedOnAdd()
-                        .HasColumnType("integer");
-
-                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+                        .HasColumnType("integer")
+                        .HasAnnotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn);
 
                     b.Property<DateTime>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
@@ -263,7 +258,7 @@ namespace StockPortfolio.Api.Migrations
                     b.HasIndex("Email")
                         .IsUnique();
 
-                    b.ToTable("Users");
+                    b.ToTable("Users", (string)null);
                 });
 
             modelBuilder.Entity("StockPortfolio.Api.Models.StockHolding", b =>

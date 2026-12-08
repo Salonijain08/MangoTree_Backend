@@ -1,29 +1,44 @@
+
 using System.Globalization;
 using ClosedXML.Excel;
 using StockPortfolio.Api.Models;
 
 namespace StockPortfolio.Api.Services;
 
+// =========================================================
+// EXCEL PURCHASE ROW
+// =========================================================
+
 public sealed record ExcelPurchaseRow(
     int SerialNo,
+    string ClientCode,
     string CompanyName,
     string Symbol,
     string Exchange,
     DateOnly BuyingDate,
     decimal BuyingQuantity,
     decimal BuyingPrice,
-    string? InstrumentKey);
+    string? InstrumentKey
+);
+
+// =========================================================
+// INTERFACE
+// =========================================================
 
 public interface IExcelImportService
 {
     IReadOnlyList<ExcelPurchaseRow> Read(Stream stream);
 }
 
+// =========================================================
+// EXCEL IMPORT SERVICE
+// =========================================================
+
 public sealed class ExcelImportService : IExcelImportService
 {
-    // =========================================================
-    // EXCEL COLUMN ALIASES
-    // =========================================================
+    // =====================================================
+    // COLUMN ALIASES
+    // =====================================================
 
     private static readonly string[] SerialAliases =
     [
@@ -37,6 +52,16 @@ public sealed class ExcelImportService : IExcelImportService
         "s.no",
         "id",
         "unique id"
+    ];
+
+    private static readonly string[] ClientCodeAliases =
+    [
+        "client code",
+        "clientcode",
+        "client id",
+        "clientid",
+        "customer code",
+        "customer id"
     ];
 
     private static readonly string[] SymbolAliases =
@@ -81,10 +106,37 @@ public sealed class ExcelImportService : IExcelImportService
         "quet"
     ];
 
+    // =====================================================
+    // SUPPORTED INDIAN DATE FORMATS
+    // =====================================================
 
-    // =========================================================
+    private static readonly string[] IndianDateFormats =
+    [
+        "dd/MM/yyyy",
+        "d/M/yyyy",
+        "dd/MM/yy",
+        "d/M/yy",
+
+        "dd-MM-yyyy",
+        "d-M-yyyy",
+        "dd-MM-yy",
+        "d-M-yy",
+
+        "dd.MM.yyyy",
+        "d.M.yyyy",
+
+        "yyyy-MM-dd",
+        "yyyy/MM/dd",
+
+        "dd MMM yyyy",
+        "d MMM yyyy",
+        "dd MMMM yyyy",
+        "d MMMM yyyy"
+    ];
+
+    // =====================================================
     // READ EXCEL
-    // =========================================================
+    // =====================================================
 
     public IReadOnlyList<ExcelPurchaseRow> Read(Stream stream)
     {
@@ -100,9 +152,9 @@ public sealed class ExcelImportService : IExcelImportService
                 ?? throw new InvalidOperationException(
                     "The Excel worksheet is empty.");
 
-            // -------------------------------------------------
-            // Find header row
-            // -------------------------------------------------
+            // =============================================
+            // FIND HEADER ROW
+            // =============================================
 
             var headerRowNumber = FindHeaderRow(used);
 
@@ -110,13 +162,14 @@ public sealed class ExcelImportService : IExcelImportService
             {
                 throw new InvalidOperationException(
                     "The header row was not found. " +
-                    "Required columns are SERIAL NO, SYMBOL, EXCHANGE, " +
-                    "BUYING DATE, QUANTITY and BUY PRICE.");
+                    "Required columns are SERIAL NO, CLIENT CODE, " +
+                    "SYMBOL, EXCHANGE, BUYING DATE, " +
+                    "QUANTITY and BUY PRICE.");
             }
 
-            // -------------------------------------------------
-            // Read headers
-            // -------------------------------------------------
+            // =============================================
+            // READ HEADERS
+            // =============================================
 
             var headers = sheet
                 .Row(headerRowNumber)
@@ -135,46 +188,43 @@ public sealed class ExcelImportService : IExcelImportService
                     x => x.Select(y => y.Column).ToList(),
                     StringComparer.OrdinalIgnoreCase);
 
-            // -------------------------------------------------
-            // Find required columns
-            // -------------------------------------------------
+            // =============================================
+            // FIND REQUIRED COLUMNS
+            // =============================================
 
             var serialColumn = FindColumn(
-                headers,
-                SerialAliases);
+                headers, SerialAliases);
+
+            var clientCodeColumn = FindColumn(
+                headers, ClientCodeAliases);
 
             var symbolColumn = FindColumn(
-                headers,
-                SymbolAliases);
+                headers, SymbolAliases);
 
             var exchangeColumn = FindColumn(
-                headers,
-                ExchangeAliases);
+                headers, ExchangeAliases);
 
             var dateColumn = FindColumn(
-                headers,
-                DateAliases);
+                headers, DateAliases);
 
             var priceColumn = FindColumn(
-                headers,
-                PriceAliases);
+                headers, PriceAliases);
 
             var quantityColumn = FindColumn(
-                headers,
-                QuantityAliases);
+                headers, QuantityAliases);
 
-
-            // -------------------------------------------------
-            // Read rows
-            // -------------------------------------------------
+            // =============================================
+            // PREPARE ROW COLLECTION
+            // =============================================
 
             var rows = new List<ExcelPurchaseRow>();
-
             var errors = new List<string>();
 
-            // Prevent duplicate Serial No inside the same Excel
             var serials = new HashSet<int>();
 
+            // =============================================
+            // PROCESS EXCEL ROWS
+            // =============================================
 
             for (
                 var rowNumber = headerRowNumber + 1;
@@ -183,26 +233,24 @@ public sealed class ExcelImportService : IExcelImportService
             {
                 var row = sheet.Row(rowNumber);
 
-
-                // =================================================
+                // =========================================
                 // SYMBOL
-                // =================================================
+                // =========================================
 
                 var symbolText = row
                     .Cell(symbolColumn)
                     .GetFormattedString()
                     .Trim();
 
-                // Completely empty row -> ignore
+                // Ignore completely empty rows
                 if (string.IsNullOrWhiteSpace(symbolText))
                 {
                     continue;
                 }
 
-
-                // =================================================
+                // =========================================
                 // SERIAL NO
-                // =================================================
+                // =========================================
 
                 if (!TryReadInt(
                         row.Cell(serialColumn),
@@ -210,25 +258,56 @@ public sealed class ExcelImportService : IExcelImportService
                     serialNo <= 0)
                 {
                     errors.Add(
-                        $"Row {rowNumber}: Serial No must be a positive whole number.");
+                        $"Row {rowNumber}: Serial No must be " +
+                        "a positive whole number.");
 
                     continue;
                 }
 
-
-                // Duplicate Serial No inside Excel
                 if (!serials.Add(serialNo))
                 {
                     errors.Add(
-                        $"Row {rowNumber}: Serial No {serialNo} is duplicated in the Excel file.");
+                        $"Row {rowNumber}: Serial No {serialNo} " +
+                        "is duplicated in the Excel file.");
 
                     continue;
                 }
 
+                // =========================================
+                // CLIENT CODE (MANDATORY)
+                // =========================================
 
-                // =================================================
+                var clientCode = row
+                    .Cell(clientCodeColumn)
+                    .GetFormattedString()
+                    .Trim()
+                    .ToUpperInvariant();
+
+                if (string.IsNullOrWhiteSpace(clientCode))
+                {
+                    errors.Add(
+                        $"Row {rowNumber}: Client Code is required " +
+                        $"for Serial No {serialNo}.");
+
+                    continue;
+                }
+
+                if (clientCode.Length > 40)
+                {
+                    errors.Add(
+                        $"Row {rowNumber}: Client Code cannot " +
+                        "exceed 40 characters.");
+
+                    continue;
+                }
+
+                // =========================================
                 // EXCHANGE
-                // =================================================
+                // =========================================
+                // Exchange is retained for market-price
+                // lookup. Client-wise grouping is handled
+                // separately by HoldingsController.
+                // =========================================
 
                 var exchange = row
                     .Cell(exchangeColumn)
@@ -241,25 +320,27 @@ public sealed class ExcelImportService : IExcelImportService
                     exchange = "NSE";
                 }
 
+                // =========================================
+                // BUYING DATE - DD/MM/YYYY
+                // =========================================
 
-                // =================================================
-                // BUYING DATE
-                // =================================================
+                var dateCell = row.Cell(dateColumn);
 
                 if (!TryReadDate(
-                        row.Cell(dateColumn),
+                        dateCell,
                         out var buyingDate))
                 {
                     errors.Add(
-                        $"Row {rowNumber}: Buying date for symbol '{symbolText}' is missing or invalid.");
+                        $"Row {rowNumber}: Buying date for " +
+                        $"symbol '{symbolText}' is missing or invalid. " +
+                        "Expected DD/MM/YYYY format.");
 
                     continue;
                 }
 
-
-                // =================================================
+                // =========================================
                 // BUY PRICE
-                // =================================================
+                // =========================================
 
                 if (!TryReadDecimal(
                         row.Cell(priceColumn),
@@ -267,15 +348,16 @@ public sealed class ExcelImportService : IExcelImportService
                     buyingPrice <= 0)
                 {
                     errors.Add(
-                        $"Row {rowNumber}: Buy price for symbol '{symbolText}' must be greater than zero.");
+                        $"Row {rowNumber}: Buy price for " +
+                        $"symbol '{symbolText}' must be " +
+                        "greater than zero.");
 
                     continue;
                 }
 
-
-                // =================================================
+                // =========================================
                 // QUANTITY
-                // =================================================
+                // =========================================
 
                 if (!TryReadDecimal(
                         row.Cell(quantityColumn),
@@ -283,15 +365,16 @@ public sealed class ExcelImportService : IExcelImportService
                     buyingQuantity <= 0)
                 {
                     errors.Add(
-                        $"Row {rowNumber}: Quantity for symbol '{symbolText}' must be greater than zero.");
+                        $"Row {rowNumber}: Quantity for " +
+                        $"symbol '{symbolText}' must be " +
+                        "greater than zero.");
 
                     continue;
                 }
 
-
-                // =================================================
+                // =========================================
                 // NORMALIZE SYMBOL
-                // =================================================
+                // =========================================
 
                 string symbol;
 
@@ -309,47 +392,33 @@ public sealed class ExcelImportService : IExcelImportService
                     continue;
                 }
 
-
-                // =================================================
+                // =========================================
                 // COMPANY NAME
-                // =================================================
-                //
-                // Your Excel does NOT have a Company Name column.
-                //
-                // Therefore we use SYMBOL as CompanyName for now.
-                //
-                // Example:
-                // SYMBOL = ATHERENERG
-                // CompanyName = ATHERENERG
-                //
-                // This does NOT affect stock grouping because the
-                // actual holding grouping is done using Symbol + Exchange.
-                //
-                // =================================================
+                // =========================================
 
                 var companyName = symbol;
 
-
-                // =================================================
+                // =========================================
                 // ADD PURCHASE ROW
-                // =================================================
+                // =========================================
 
                 rows.Add(
                     new ExcelPurchaseRow(
                         SerialNo: serialNo,
+                        ClientCode: clientCode,
                         CompanyName: companyName,
                         Symbol: symbol,
                         Exchange: exchange,
                         BuyingDate: buyingDate,
                         BuyingQuantity: buyingQuantity,
                         BuyingPrice: buyingPrice,
-                        InstrumentKey: null));
+                        InstrumentKey: null
+                    ));
             }
 
-
-            // =====================================================
+            // =============================================
             // VALIDATION ERRORS
-            // =====================================================
+            // =============================================
 
             if (errors.Count > 0)
             {
@@ -358,17 +427,16 @@ public sealed class ExcelImportService : IExcelImportService
                     string.Join(" ", errors.Take(10)));
             }
 
-
-            // =====================================================
-            // NO VALID ROWS
-            // =====================================================
+            // =============================================
+            // NO VALID RECORDS
+            // =============================================
 
             if (rows.Count == 0)
             {
                 throw new InvalidOperationException(
-                    "No valid stock purchase records were found in the Excel file.");
+                    "No valid stock purchase records " +
+                    "were found in the Excel file.");
             }
-
 
             return rows;
         }
@@ -379,14 +447,14 @@ public sealed class ExcelImportService : IExcelImportService
         catch (Exception ex)
         {
             throw new InvalidOperationException(
-                $"The Excel file could not be read: {ex.Message}");
+                $"The Excel file could not be read: {ex.Message}",
+                ex);
         }
     }
 
-
-    // =========================================================
+    // =====================================================
     // FIND HEADER ROW
-    // =========================================================
+    // =====================================================
 
     private static int FindHeaderRow(IXLRange used)
     {
@@ -397,19 +465,9 @@ public sealed class ExcelImportService : IExcelImportService
                 .Select(x => Normalize(x.GetString()))
                 .ToList();
 
-            // Your Excel requires:
-            //
-            // SERIAL NO
-            // SYMBOL
-            // EXCHANGE
-            // BUYING DATE
-            // QUANTITY
-            // BUY PRICE
-            //
-            // Company Name is NOT required.
-
             if (
                 HasAlias(values, SerialAliases) &&
+                HasAlias(values, ClientCodeAliases) &&
                 HasAlias(values, SymbolAliases) &&
                 HasAlias(values, ExchangeAliases) &&
                 HasAlias(values, DateAliases) &&
@@ -423,10 +481,9 @@ public sealed class ExcelImportService : IExcelImportService
         return 0;
     }
 
-
-    // =========================================================
+    // =====================================================
     // CHECK HEADER ALIAS
-    // =========================================================
+    // =====================================================
 
     private static bool HasAlias(
         IEnumerable<string> values,
@@ -434,15 +491,15 @@ public sealed class ExcelImportService : IExcelImportService
     {
         var expected = aliases
             .Select(Normalize)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .ToHashSet(
+                StringComparer.OrdinalIgnoreCase);
 
         return values.Any(expected.Contains);
     }
 
-
-    // =========================================================
+    // =====================================================
     // FIND COLUMN
-    // =========================================================
+    // =====================================================
 
     private static int FindColumn(
         IReadOnlyDictionary<string, List<int>> headers,
@@ -463,21 +520,19 @@ public sealed class ExcelImportService : IExcelImportService
             }
         }
 
-
         if (required)
         {
             throw new InvalidOperationException(
-                $"Required Excel column is missing: {aliases.First()}.");
+                $"Required Excel column is missing: " +
+                $"{aliases.First()}.");
         }
-
 
         return 0;
     }
 
-
-    // =========================================================
+    // =====================================================
     // READ INTEGER
-    // =========================================================
+    // =====================================================
 
     private static bool TryReadInt(
         IXLCell cell,
@@ -499,10 +554,9 @@ public sealed class ExcelImportService : IExcelImportService
             out value);
     }
 
-
-    // =========================================================
+    // =====================================================
     // READ DECIMAL
-    // =========================================================
+    // =====================================================
 
     private static bool TryReadDecimal(
         IXLCell cell,
@@ -526,10 +580,22 @@ public sealed class ExcelImportService : IExcelImportService
             out value);
     }
 
-
-    // =========================================================
-    // READ DATE
-    // =========================================================
+    // =====================================================
+    // READ DATE - INDIAN DD/MM/YYYY
+    // =====================================================
+    //
+    // Important:
+    //
+    // 12/08/2026 = 12 August 2026
+    // 08/12/2026 = 08 December 2026
+    //
+    // We first interpret the formatted Excel text
+    // using Indian date formats.
+    //
+    // This avoids automatically assuming
+    // US MM/DD/YYYY format.
+    //
+    // =====================================================
 
     private static bool TryReadDate(
         IXLCell cell,
@@ -537,22 +603,58 @@ public sealed class ExcelImportService : IExcelImportService
     {
         value = default;
 
+        // =============================================
+        // 1. READ DISPLAYED EXCEL DATE
+        // =============================================
 
-        // -------------------------------------------------
-        // Excel native DateTime
-        // -------------------------------------------------
+        var text = cell
+            .GetFormattedString()
+            .Trim();
 
-        if (cell.TryGetValue<DateTime>(out var date))
+        // =============================================
+        // 2. PARSE DD/MM/YYYY FIRST
+        // =============================================
+
+        if (!string.IsNullOrWhiteSpace(text))
         {
-            value = DateOnly.FromDateTime(date);
+            if (DateTime.TryParseExact(
+                    text,
+                    IndianDateFormats,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.None,
+                    out var parsedDate))
+            {
+                value = DateOnly.FromDateTime(
+                    parsedDate);
+
+                return true;
+            }
+
+            // A text date must follow a supported
+            // format. Do not silently reinterpret it
+            // using another locale.
+            if (cell.DataType == XLDataType.Text)
+            {
+                return false;
+            }
+        }
+
+        // =============================================
+        // 3. FALLBACK - NATIVE EXCEL DATE
+        // =============================================
+
+        if (cell.TryGetValue<DateTime>(
+                out var excelDate))
+        {
+            value = DateOnly.FromDateTime(
+                excelDate);
 
             return true;
         }
 
-
-        // -------------------------------------------------
-        // Excel DateTimeOffset
-        // -------------------------------------------------
+        // =============================================
+        // 4. DATETIMEOFFSET FALLBACK
+        // =============================================
 
         if (cell.TryGetValue<DateTimeOffset>(
                 out var dateOffset))
@@ -563,79 +665,12 @@ public sealed class ExcelImportService : IExcelImportService
             return true;
         }
 
-
-        // -------------------------------------------------
-        // String date
-        // -------------------------------------------------
-
-        var text = cell
-            .GetFormattedString()
-            .Trim();
-
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-
-        var formats = new[]
-        {
-            "dd/MM/yyyy",
-            "dd/MM/yy",
-            "d/M/yyyy",
-            "d/M/yy",
-
-            "yyyy-MM-dd",
-
-            "dd-MM-yyyy",
-            "dd-MM-yy",
-
-            "d-M-yyyy",
-            "d-M-yy",
-
-            "MM/dd/yyyy",
-            "M/d/yyyy"
-        };
-
-
-        if (
-            DateTime.TryParseExact(
-                text,
-                formats,
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.None,
-                out date))
-        {
-            value = DateOnly.FromDateTime(date);
-
-            return true;
-        }
-
-
-        // -------------------------------------------------
-        // Fallback Indian culture
-        // -------------------------------------------------
-
-        if (
-            DateTime.TryParse(
-                text,
-                CultureInfo.GetCultureInfo("en-IN"),
-                DateTimeStyles.None,
-                out date))
-        {
-            value = DateOnly.FromDateTime(date);
-
-            return true;
-        }
-
-
         return false;
     }
 
-
-    // =========================================================
+    // =====================================================
     // NORMALIZE HEADER / TEXT
-    // =========================================================
+    // =====================================================
 
     private static string Normalize(string value)
     {
