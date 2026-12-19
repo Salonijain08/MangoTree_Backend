@@ -589,11 +589,7 @@ public sealed class ExcelImportService : IExcelImportService
     // 12/08/2026 = 12 August 2026
     // 08/12/2026 = 08 December 2026
     //
-    // We first interpret the formatted Excel text
-    // using Indian date formats.
-    //
-    // This avoids automatically assuming
-    // US MM/DD/YYYY format.
+    // Native dates use their stored value. Text dates use Indian date formats.
     //
     // =====================================================
 
@@ -602,6 +598,12 @@ public sealed class ExcelImportService : IExcelImportService
         out DateOnly value)
     {
         value = default;
+
+        if (cell.DataType == XLDataType.DateTime && cell.TryGetValue<DateTime>(out var nativeDate))
+        {
+            value = DateOnly.FromDateTime(nativeDate);
+            return true;
+        }
 
         // =============================================
         // 1. READ DISPLAYED EXCEL DATE

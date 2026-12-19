@@ -769,7 +769,7 @@ public sealed class HoldingsController(
         var untaggedLegacyPurchases = await db.StockPurchases
             .Include(x => x.StockHolding)
             .Where(x => x.UserId == userId && !x.ExcelSerialNo.HasValue &&
-                x.StockHolding.PortfolioClientId == null)
+                (x.StockHolding.PortfolioClientId == null || x.ImportSource == "EXCEL"))
             .ToListAsync(ct);
         foreach (var row in rows)
         {
@@ -796,7 +796,7 @@ public sealed class HoldingsController(
         }
 
         var existingExcelSerials = importsBySerial.Keys.ToHashSet();
-        var movedSerials = new HashSet<int>();
+        var changedSerials = new HashSet<int>();
         var affectedSources = new HashSet<StockHolding>();
         var reassignedPurchases = 0;
         var usedDisplaySerials = (await db.StockPurchases
@@ -804,36 +804,6 @@ public sealed class HoldingsController(
             .Select(x => x.SerialNo)
             .ToListAsync(ct)).ToHashSet();
         var nextDisplaySerial = usedDisplaySerials.Count == 0 ? 1 : usedDisplaySerials.Max() + 1;
-
-        // Validate previously imported Excel rows before any reassignment.
-        // These purchases are the authoritative ledger; never duplicate them.
-        foreach (var row in rows)
-        {
-            if (!importsBySerial.TryGetValue(row.SerialNo, out var previous))
-                continue;
-
-            var oldHolding = previous.StockHolding;
-
-            // Compare field by field and report the actual difference.
-            // Do NOT silently overwrite an already imported purchase.
-            var differences = new List<string>();
-            if (!string.Equals(oldHolding.Symbol?.Trim(), row.Symbol?.Trim(),
-                    StringComparison.OrdinalIgnoreCase))
-                differences.Add($"Symbol (DB='{oldHolding.Symbol}', Excel='{row.Symbol}')");
-            if (previous.BuyingDate != row.BuyingDate)
-                differences.Add($"BuyingDate (DB={previous.BuyingDate:yyyy-MM-dd}, Excel={row.BuyingDate:yyyy-MM-dd})");
-            if (previous.BuyingQuantity != row.BuyingQuantity)
-                differences.Add($"BuyingQuantity (DB={previous.BuyingQuantity}, Excel={row.BuyingQuantity})");
-            if (previous.BuyingPrice != row.BuyingPrice)
-                differences.Add($"BuyingPrice (DB={previous.BuyingPrice}, Excel={row.BuyingPrice})");
-
-            if (differences.Count > 0)
-                throw new InvalidOperationException(
-                    $"Excel Serial {row.SerialNo} differs: {string.Join("; ", differences)}. " +
-                    "No purchase was changed. Verify the OneDrive Excel source and date format.");
-
-
-        }
 
         // Client + Symbol identifies one holding regardless of the Excel exchange.
         // Market quote still uses the holding's existing exchange (first import wins).
@@ -866,7 +836,9 @@ public sealed class HoldingsController(
                 "They must be merged safely before syncing (sale allocations may exist).");
 
         var imported = 0;
+        var updated = 0;
         var skipped = 0;
+        var blockedUpdates = new HashSet<int>();
         var newlyCreatedHoldings = 0;
         var reconciledExistingPurchases = 0;
 
@@ -1042,32 +1014,46 @@ public sealed class HoldingsController(
 
             foreach (var lot in lots)
             {
-                movedSerials.Add(lot.ExcelSerialNo!.Value);
+                changedSerials.Add(lot.ExcelSerialNo!.Value);
                 reconciledExistingPurchases++;
             }
         }
 
-        // Reconcile historical rows and client changes for existing Excel purchases.
-        // Remaining individual reassignments must have no selling history.
-        // Legacy holdings with verifiable sales were handled above.
-        // Manual purchases without ExcelSerialNo stay unassigned; never guess.
+        // Apply sheet corrections to the purchase identified by its Excel serial.
         foreach (var row in rows)
         {
+            ct.ThrowIfCancellationRequested();
             if (!importsBySerial.TryGetValue(row.SerialNo, out var purchase)) continue;
             var oldHolding = purchase.StockHolding;
             int clientId = clientsByCode[row.ClientCode.Trim()].Id;
-            if (oldHolding.PortfolioClientId == clientId) continue;
+            var clientChanged = oldHolding.PortfolioClientId != clientId;
+            var symbolChanged = !string.Equals(oldHolding.Symbol.Trim(), row.Symbol.Trim(),
+                StringComparison.OrdinalIgnoreCase);
+            var dateChanged = purchase.BuyingDate != row.BuyingDate;
+            var detailsChanged = dateChanged || purchase.BuyingQuantity != row.BuyingQuantity ||
+                purchase.BuyingPrice != row.BuyingPrice;
+            var move = clientChanged || symbolChanged;
+            if (!move && !detailsChanged) continue;
             var wasLegacy = !oldHolding.PortfolioClientId.HasValue;
 
-            if (await db.StockSales.AnyAsync(x => x.StockHoldingId == oldHolding.Id, ct) ||
-                await db.StockSaleAllocations.AnyAsync(x => x.StockPurchase.StockHoldingId == oldHolding.Id, ct))
-                throw new InvalidOperationException(
-                    $"Excel Serial {row.SerialNo} is in a holding with selling history. " +
-                    "FIFO sale allocations require manual client-by-client migration.");
+            if (await db.StockSaleAllocations.AnyAsync(a => a.StockPurchaseId == purchase.Id, ct))
+            {
+                blockedUpdates.Add(row.SerialNo);
+                continue;
+            }
 
-            var target = existingHoldings.SingleOrDefault(x =>
+            if (await db.StockSales.AnyAsync(s => s.StockHoldingId == oldHolding.Id &&
+                    (s.SellingQuantity <= 0 || s.Allocations.Sum(a => (decimal?)a.Quantity) != s.SellingQuantity ||
+                     s.Allocations.Any(a => a.Quantity <= 0 || a.StockPurchase.StockHoldingId != oldHolding.Id)), ct))
+            {
+                blockedUpdates.Add(row.SerialNo);
+                continue;
+            }
+
+            var target = move ? existingHoldings.SingleOrDefault(x =>
                 x.PortfolioClientId == clientId &&
-                string.Equals(x.Symbol.Trim(), row.Symbol.Trim(), StringComparison.OrdinalIgnoreCase));
+                string.Equals(x.Symbol.Trim(), row.Symbol.Trim(), StringComparison.OrdinalIgnoreCase))
+                : oldHolding;
 
             if (target is null)
             {
@@ -1077,7 +1063,7 @@ public sealed class HoldingsController(
                     PortfolioClientId = clientId,
                     Symbol = row.Symbol.Trim().ToUpperInvariant(),
                     Exchange = row.Exchange,
-                    CompanyName = oldHolding.CompanyName ?? row.CompanyName,
+                    CompanyName = symbolChanged ? row.CompanyName : oldHolding.CompanyName ?? row.CompanyName,
                     InstrumentKey = row.InstrumentKey,
                     BuyingDate = row.BuyingDate,
                     BuyingQuantity = 0m,
@@ -1090,25 +1076,29 @@ public sealed class HoldingsController(
                 newlyCreatedHoldings++;
             }
 
-            if (target.Id != 0 &&
-                (await db.StockSales.AnyAsync(x => x.StockHoldingId == target.Id, ct) ||
-                 await db.StockSaleAllocations.AnyAsync(x => x.StockPurchase.StockHoldingId == target.Id, ct)))
-                throw new InvalidOperationException(
-                    $"Excel Serial {row.SerialNo} cannot be moved: target holding has selling history.");
-
-            purchase.StockHolding = target;
-            db.ChangeTracker.DetectChanges();
-            affectedSources.Add(oldHolding);
-            movedSerials.Add(row.SerialNo);
-            HoldingAggregationService.Recalculate(target);
-            target.UpdatedAtUtc = DateTime.UtcNow;
-            if (oldHolding.Purchases.Count > 0)
+            if ((move || dateChanged) && target.Id != 0 && await db.StockSales.AnyAsync(
+                    s => s.StockHoldingId == target.Id && s.SellingDate >= row.BuyingDate, ct))
             {
-                HoldingAggregationService.Recalculate(oldHolding);
-                oldHolding.UpdatedAtUtc = DateTime.UtcNow;
+                blockedUpdates.Add(row.SerialNo);
+                continue;
             }
+
+            purchase.BuyingDate = row.BuyingDate;
+            purchase.BuyingQuantity = row.BuyingQuantity;
+            purchase.BuyingPrice = row.BuyingPrice;
+            if (move)
+            {
+                purchase.StockHolding = target;
+                db.ChangeTracker.DetectChanges();
+                affectedSources.Add(oldHolding);
+                if (oldHolding.Purchases.Count > 0)
+                    HoldingAggregationService.Recalculate(oldHolding);
+            }
+            changedSerials.Add(row.SerialNo);
+            HoldingAggregationService.Recalculate(target);
             if (wasLegacy) reconciledExistingPurchases++;
-            else reassignedPurchases++;
+            else if (clientChanged) reassignedPurchases++;
+            if (detailsChanged || symbolChanged) updated++;
         }
 
 
@@ -1128,7 +1118,7 @@ public sealed class HoldingsController(
             if (existingExcelSerials.Contains(
                     row.SerialNo))
             {
-                if (!movedSerials.Contains(row.SerialNo)) skipped++;
+                if (!changedSerials.Contains(row.SerialNo) && !blockedUpdates.Contains(row.SerialNo)) skipped++;
 
                 continue;
             }
@@ -1317,8 +1307,12 @@ public sealed class HoldingsController(
         await transaction.CommitAsync(ct);
         return new
         {
-            message = $"Excel sync completed. {imported} imported, {reassignedPurchases} reassigned.",
+            message = $"Excel sync completed. {imported} imported, {updated} updated, {reassignedPurchases} reassigned." +
+                (blockedUpdates.Count == 0 ? "" :
+                    $" FIFO review required for Excel serial(s): {string.Join(", ", blockedUpdates)}."),
             imported,
+            updated,
+            blockedUpdates,
             reconciledExistingPurchases,
             reassignedPurchases,
             removedEmptyHoldings,
